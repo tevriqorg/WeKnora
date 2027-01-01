@@ -57,6 +57,7 @@ type TemporalEpisodeBinding struct {
 	TemporalAttempt         int            `json:"temporal_attempt" gorm:"not null;default:0"`
 	CreatedAt               time.Time      `json:"created_at"`
 	CompletedAt             *time.Time     `json:"completed_at"`
+	SupersededAt            *time.Time     `json:"superseded_at"`
 	LastError               string         `json:"last_error" gorm:"type:text"`
 }
 

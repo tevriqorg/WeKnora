@@ -79,7 +79,7 @@ func (r *TemporalRepository) UpsertEpisodeBinding(ctx context.Context, binding *
 	return r.db.WithContext(ctx).Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "episode_uuid"}},
 		DoUpdates: clause.AssignmentColumns([]string{
-			"temporal_status", "temporal_attempt", "completed_at", "last_error",
+			"temporal_status", "temporal_attempt", "completed_at", "superseded_at", "last_error",
 		}),
 	}).Create(binding).Error
 }
@@ -209,7 +209,11 @@ func (r *TemporalRepository) MarkSupersededEpisodeBindings(ctx context.Context, 
 	if len(keepEpisodeUUIDs) > 0 {
 		q = q.Where("episode_uuid NOT IN ?", keepEpisodeUUIDs)
 	}
-	return q.Update("temporal_status", types.TemporalStatusStale).Error
+	now := time.Now().UTC()
+	return q.Updates(map[string]any{
+		"temporal_status": types.TemporalStatusStale,
+		"superseded_at":   now,
+	}).Error
 }
 
 func (r *TemporalRepository) InsertTransitions(ctx context.Context, transitions []types.TemporalTransitionBinding) error {

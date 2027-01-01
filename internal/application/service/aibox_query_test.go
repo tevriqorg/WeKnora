@@ -119,3 +119,105 @@ func TestAIBOXDifferentAuthorityClaimsRemainConflict(t *testing.T) {
 }
 
 func intPtr(v int) *int { return &v }
+
+type stubAIBOXKBLookup map[string]*types.KnowledgeBase
+
+func (m stubAIBOXKBLookup) GetKnowledgeBaseByIDOnly(_ context.Context, id string) (*types.KnowledgeBase, error) {
+	return m[id], nil
+}
+
+func TestAIBOXQueryRespectsKBTemporalSwitchWithoutDegradingMixedScope(t *testing.T) {
+	repo, db := testAIBOXTemporalDB(t)
+	seedAIBOXGeneration(t, db)
+	now := time.Now().UTC()
+	require.NoError(t, db.Create(&types.SourceRevision{RevisionID: "rev-1", KnowledgeID: "kn-1", RevisionSeq: 1, IsCurrent: true, ObservedAt: now, CreatedAt: now}).Error)
+	require.NoError(t, db.Create(&types.TemporalEpisodeBinding{
+		EpisodeUUID: "ep-1", GenerationID: "gen-1", GroupID: "group-1", KnowledgeID: "kn-1",
+		SourceRevisionID: "rev-1", WindowOrdinal: intPtr(0), ReferenceTime: now, SourceKind: "text",
+		AuthorityKey: "official", EvidenceSnapshot: "fact", SnapshotHash: "h1",
+		ExtractionSchemaVersion: "v1", ModelConfigFingerprint: "m1", TemporalStatus: types.TemporalStatusReady,
+	}).Error)
+
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var req TemporalSearchRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		require.Equal(t, []string{"group-1"}, req.GroupIDs)
+		_ = json.NewEncoder(w).Encode(TemporalSearchResponse{Facts: []TemporalSearchFact{
+			{UUID: "fact-1", Fact: "Alice works at NewCo", Relation: "works_at", GroupID: "group-1", Episodes: []string{"ep-1"}, CreatedAt: now, Source: TemporalSearchEntity{UUID: "alice"}, Target: TemporalSearchEntity{UUID: "newco"}},
+		}, Freshness: TemporalSearchFreshness{Mode: "current", EvaluatedAt: now}})
+	}))
+	defer server.Close()
+
+	enabled := true
+	disabled := false
+	kbs := stubAIBOXKBLookup{
+		"kb-1":   {ID: "kb-1", TenantID: 7, IndexingStrategy: types.IndexingStrategy{VectorEnabled: true, KeywordEnabled: true, TemporalEnabled: &enabled}},
+		"kb-ref": {ID: "kb-ref", TenantID: 7, IndexingStrategy: types.IndexingStrategy{VectorEnabled: true, KeywordEnabled: true, TemporalEnabled: &disabled}},
+	}
+	svc := &aiboxQueryService{temporalRepo: repo, kbs: kbs, adapterURL: server.URL}
+
+	got, err := svc.Query(aiboxTenantContext(), types.AIBOXQueryInput{
+		Query: "现在 Alice 在哪里？", KBIDs: []string{"kb-1", "kb-ref"}, Mode: types.AIBOXQueryModeCurrent,
+	})
+	require.NoError(t, err)
+	require.False(t, got.TemporalDegraded)
+	require.True(t, got.TemporalRequired)
+	require.Len(t, got.TemporalFacts, 1)
+	require.EqualValues(t, 1, calls.Load())
+
+	refOnly, err := svc.Query(aiboxTenantContext(), types.AIBOXQueryInput{
+		Query: "现在 Alice 在哪里？", KBIDs: []string{"kb-ref"}, Mode: types.AIBOXQueryModeCurrent,
+	})
+	require.NoError(t, err)
+	require.False(t, refOnly.TemporalDegraded)
+	require.False(t, refOnly.TemporalRequired)
+	require.Empty(t, refOnly.TemporalFacts)
+	require.EqualValues(t, 1, calls.Load())
+}
+
+func TestAIBOXQueryValidAtAndKnownAtRespectProjectionSupersession(t *testing.T) {
+	repo, db := testAIBOXTemporalDB(t)
+	seedAIBOXGeneration(t, db)
+	t0 := time.Date(2026, 10, 1, 8, 0, 0, 0, time.UTC)
+	tSuperseded := time.Date(2026, 10, 10, 8, 0, 0, 0, time.UTC)
+	tBefore := time.Date(2026, 10, 5, 8, 0, 0, 0, time.UTC)
+	tAfter := time.Date(2026, 10, 15, 8, 0, 0, 0, time.UTC)
+
+	require.NoError(t, db.Create(&types.SourceRevision{RevisionID: "rev-1", KnowledgeID: "kn-1", RevisionSeq: 1, IsCurrent: true, ObservedAt: t0, CreatedAt: t0}).Error)
+	require.NoError(t, db.Create(&types.TemporalEpisodeBinding{
+		EpisodeUUID: "ep-stale", GenerationID: "gen-1", GroupID: "group-1", KnowledgeID: "kn-1",
+		SourceRevisionID: "rev-1", WindowOrdinal: intPtr(0), ReferenceTime: t0, SourceKind: "text",
+		AuthorityKey: "official", EvidenceSnapshot: "old", SnapshotHash: "h1",
+		ExtractionSchemaVersion: "v1", ModelConfigFingerprint: "m1",
+		TemporalStatus: types.TemporalStatusStale, CreatedAt: t0, SupersededAt: &tSuperseded,
+	}).Error)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(TemporalSearchResponse{Facts: []TemporalSearchFact{
+			{UUID: "fact-stale", Fact: "Alice worked at OldCo", Relation: "works_at", GroupID: "group-1", Episodes: []string{"ep-stale"}, CreatedAt: t0, Source: TemporalSearchEntity{UUID: "alice"}, Target: TemporalSearchEntity{UUID: "oldco"}},
+		}, Freshness: TemporalSearchFreshness{Mode: "valid_at", EvaluatedAt: tAfter}})
+	}))
+	defer server.Close()
+	svc := &aiboxQueryService{temporalRepo: repo, adapterURL: server.URL}
+
+	gotValid, err := svc.Query(aiboxTenantContext(), types.AIBOXQueryInput{
+		Query: "Where was Alice?", KBIDs: []string{"kb-1"}, Mode: types.AIBOXQueryModeValidAt, ValidTime: &tAfter,
+	})
+	require.NoError(t, err)
+	require.Empty(t, gotValid.TemporalFacts)
+
+	gotKnownAfter, err := svc.Query(aiboxTenantContext(), types.AIBOXQueryInput{
+		Query: "What did we know?", KBIDs: []string{"kb-1"}, Mode: types.AIBOXQueryModeKnownAt, KnownTime: &tAfter,
+	})
+	require.NoError(t, err)
+	require.Empty(t, gotKnownAfter.TemporalFacts)
+
+	gotKnownBefore, err := svc.Query(aiboxTenantContext(), types.AIBOXQueryInput{
+		Query: "What did we know?", KBIDs: []string{"kb-1"}, Mode: types.AIBOXQueryModeKnownAt, KnownTime: &tBefore,
+	})
+	require.NoError(t, err)
+	require.Len(t, gotKnownBefore.TemporalFacts, 1)
+	require.Equal(t, "fact-stale", gotKnownBefore.TemporalFacts[0].FactUUID)
+}

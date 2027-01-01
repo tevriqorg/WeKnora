@@ -49,8 +49,9 @@ func (s *TemporalEnrichmentService) Handle(ctx context.Context, task *asynq.Task
 		logger.Infof(ctx, "temporal: attempt %d superseded for %s, skipping stale enrichment", payload.Attempt, payload.KnowledgeID)
 		return nil
 	}
+	skipFinalizeSlot := false
 	defer func() {
-		if !payload.FinalizesSlot || (retErr != nil && !isFinalAsynqAttempt(ctx)) ||
+		if skipFinalizeSlot || !payload.FinalizesSlot || (retErr != nil && !isFinalAsynqAttempt(ctx)) ||
 			attemptSuperseded(ctx, s.tracker, payload.KnowledgeID, payload.Attempt) {
 			return
 		}
@@ -95,6 +96,23 @@ func (s *TemporalEnrichmentService) Handle(ctx context.Context, task *asynq.Task
 		[]types.ChunkType{types.ChunkTypeText, types.ChunkTypeImageOCR, types.ChunkTypeImageCaption})
 	if err != nil {
 		return fmt.Errorf("list temporal evidence chunks: %w", err)
+	}
+	if derived != nil {
+		for _, ch := range chunks {
+			if ch == nil || !ch.IsEnabled || strings.TrimSpace(ch.EmbeddingContent()) == "" {
+				continue
+			}
+			chunkSnap, err := ch.DerivedSnapshotHash()
+			if err != nil {
+				return fmt.Errorf("read chunk derived snapshot: %w", err)
+			}
+			if chunkSnap != payload.SnapshotHash {
+				skipFinalizeSlot = true
+				logger.Infof(ctx, "temporal: chunk %s snapshot %q does not match payload %q for knowledge=%s, skipping premature extraction",
+					ch.ID, chunkSnap, payload.SnapshotHash, payload.KnowledgeID)
+				return nil
+			}
+		}
 	}
 	windows, err := buildTemporalEvidenceWindows(chunks, defaultTemporalWindowChars)
 	if err != nil {

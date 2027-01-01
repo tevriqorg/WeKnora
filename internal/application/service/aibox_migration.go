@@ -80,6 +80,9 @@ func (s *AIBOXMigrationService) Preflight(ctx context.Context, cfg AIBOXMigratio
 	}
 	for i := range kbs {
 		kb := &kbs[i]
+		if !kb.IndexingStrategy.IsTemporalEnabled() {
+			continue
+		}
 		generation, err := s.temporalRepo.GetActiveGeneration(ctx, kb.TenantID, kb.ID)
 		if err != nil {
 			return report, err
@@ -253,6 +256,9 @@ func (s *AIBOXMigrationService) ensureInitialGenerations(ctx context.Context, cf
 	}
 	for i := range kbs {
 		kb := &kbs[i]
+		if !kb.IndexingStrategy.IsTemporalEnabled() {
+			continue
+		}
 		active, err := s.temporalRepo.GetActiveGeneration(ctx, kb.TenantID, kb.ID)
 		if err != nil {
 			return err
@@ -345,6 +351,9 @@ func (s *AIBOXMigrationService) enqueueTemporalBackfill(ctx context.Context, rep
 	}
 	for i := range kbs {
 		kb := &kbs[i]
+		if !kb.IndexingStrategy.IsTemporalEnabled() {
+			continue
+		}
 		generation, err := s.temporalRepo.GetActiveGeneration(ctx, kb.TenantID, kb.ID)
 		if err != nil {
 			return err
