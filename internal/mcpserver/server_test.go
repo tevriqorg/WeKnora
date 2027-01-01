@@ -11,9 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Tencent/WeKnora/internal/agent/tools"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/gin-gonic/gin"
+	"github.com/mark3labs/mcp-go/mcp"
 )
 
 // recordingEndpointRepo captures last_used touches so the guard's background
@@ -198,4 +200,28 @@ func TestRateLimitPerEndpoint(t *testing.T) {
 func TestTouchLastUsedToleratesMissingRepository(_ *testing.T) {
 	srv := &Server{}
 	srv.touchLastUsed(context.Background(), "ep-1") // must not panic
+}
+
+func TestGuardToolInjectsConfiguredOutputBudget(t *testing.T) {
+	t.Setenv(mcpMaxToolOutputEnv, "64000")
+	srv := NewServer(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	ep := &types.MCPEndpoint{
+		ID: "ep-budget", TenantID: 1, Enabled: true, RateLimitPerMinute: 100,
+		Tools: types.StringArray{types.MCPEndpointToolSearchKnowledge},
+	}
+	var observed int
+	handler := srv.guardTool(func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		observed = tools.OutputBudget(ctx)
+		return mcp.NewToolResultText("ok"), nil
+	})
+	ctx := context.WithValue(context.Background(), types.MCPEndpointContextKey, ep)
+	var req mcp.CallToolRequest
+	req.Params.Name = types.MCPEndpointToolSearchKnowledge
+	res, err := handler(ctx, req)
+	if err != nil || res == nil || res.IsError {
+		t.Fatalf("unexpected guardTool error: err=%v res=%v", err, res)
+	}
+	if observed != 64000 {
+		t.Fatalf("expected output budget 64000, got %d", observed)
+	}
 }

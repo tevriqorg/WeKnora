@@ -16,6 +16,7 @@ import (
 const (
 	DerivedKnowledgeEnvelopeSchema = "aibox.derived-knowledge-envelope/v1"
 	KnowledgeDerivedMetadataKey    = "_aibox_derived"
+	ChunkDerivedSnapshotKey        = "_aibox_derived_snapshot"
 )
 
 var allowedDerivedCapabilities = map[string]bool{
@@ -245,5 +246,41 @@ func (k *Knowledge) SetDerivedMetadata(meta *DerivedKnowledgeMetadata) error {
 		return err
 	}
 	k.Metadata = JSON(b)
+	return nil
+}
+
+func (c *Chunk) DerivedSnapshotHash() (string, error) {
+	if c == nil || len(c.Metadata) == 0 {
+		return "", nil
+	}
+	fields, err := c.Metadata.Map()
+	if err != nil {
+		return "", err
+	}
+	raw, ok := fields[ChunkDerivedSnapshotKey]
+	if !ok || raw == nil {
+		return "", nil
+	}
+	s, ok := raw.(string)
+	if !ok {
+		return "", errors.New("invalid chunk derived snapshot metadata type")
+	}
+	return strings.TrimSpace(s), nil
+}
+
+func (c *Chunk) SetDerivedSnapshotHash(snapshotHash string) error {
+	if c == nil || strings.TrimSpace(snapshotHash) == "" {
+		return nil
+	}
+	fields, err := c.Metadata.Map()
+	if err != nil {
+		return err
+	}
+	fields[ChunkDerivedSnapshotKey] = strings.TrimSpace(snapshotHash)
+	b, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	c.Metadata = JSON(b)
 	return nil
 }

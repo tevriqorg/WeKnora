@@ -3,7 +3,11 @@ package types
 import (
 	"database/sql/driver"
 	"encoding/json"
+	"os"
+	"strings"
 )
+
+const TemporalDefaultKBEnabledEnv = "WEKNORA_TEMPORAL_DEFAULT_KB_ENABLED"
 
 // IndexingStrategy controls which indexing pipelines are active for a knowledge base.
 // Each boolean flag independently enables/disables a processing pipeline.
@@ -17,6 +21,23 @@ type IndexingStrategy struct {
 	WikiEnabled bool `yaml:"wiki_enabled" json:"wiki_enabled"`
 	// GraphEnabled enables knowledge graph entity/relation extraction
 	GraphEnabled bool `yaml:"graph_enabled" json:"graph_enabled"`
+	// TemporalEnabled controls whether AIBOX Temporal Enrichment (Graphiti/Neo4j)
+	// is enabled for this knowledge base. Nil falls back to WEKNORA_TEMPORAL_DEFAULT_KB_ENABLED
+	// (default true for backward compatibility with AIBOX 0.8 KBs).
+	TemporalEnabled *bool `yaml:"temporal_enabled,omitempty" json:"temporal_enabled,omitempty"`
+}
+
+// IsTemporalEnabled reports whether Temporal Enrichment is enabled for a KB.
+func (s IndexingStrategy) IsTemporalEnabled() bool {
+	if s.TemporalEnabled != nil {
+		return *s.TemporalEnabled
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(TemporalDefaultKBEnabledEnv))) {
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return true
+	}
 }
 
 // DefaultIndexingStrategy returns the default strategy matching the legacy behavior:

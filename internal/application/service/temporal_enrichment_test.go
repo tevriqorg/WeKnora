@@ -170,6 +170,7 @@ func TestDerivedTemporalSnapshotRefreshesUnchangedNativeRevision(t *testing.T) {
     require.NoError(t, db.First(&knowledge, "id = ?", "kn-1").Error)
     require.NoError(t, knowledge.SetDerivedMetadata(&types.DerivedKnowledgeMetadata{SnapshotHash: "derived-v1", SourceRevisionID: "native-unchanged"}))
     require.NoError(t, db.Model(&types.Knowledge{}).Where("id = ?", "kn-1").Update("metadata", knowledge.Metadata).Error)
+    stampChunkSnapshot(t, db, "chunk-1", "derived-v1")
 
     require.NoError(t, service.Handle(context.Background(), temporalTaskForSnapshot(t, "derived-v1")))
     require.EqualValues(t, 1, calls.Load())
@@ -178,6 +179,7 @@ func TestDerivedTemporalSnapshotRefreshesUnchangedNativeRevision(t *testing.T) {
     require.EqualValues(t, 1, sourceCount)
 
     require.NoError(t, db.Model(&types.Chunk{}).Where("id = ?", "chunk-1").Update("content", "Alice works at Contoso since correction.").Error)
+    stampChunkSnapshot(t, db, "chunk-1", "derived-v2")
     require.NoError(t, knowledge.SetDerivedMetadata(&types.DerivedKnowledgeMetadata{SnapshotHash: "derived-v2", SourceRevisionID: "native-unchanged"}))
     require.NoError(t, db.Model(&types.Knowledge{}).Where("id = ?", "kn-1").Updates(map[string]any{
         "metadata": knowledge.Metadata, "parse_status": types.ParseStatusFinalizing, "pending_subtasks_count": 1,
@@ -243,6 +245,7 @@ func TestDerivedTemporalBackfillDoesNotReleaseLiveParseSlot(t *testing.T) {
 	}))
 	require.NoError(t, db.Model(&types.Knowledge{}).Where("id = ?", "kn-1").
 		Update("metadata", knowledge.Metadata).Error)
+	stampChunkSnapshot(t, db, "chunk-1", "derived-v1")
 	payload, err := json.Marshal(types.TemporalEnrichmentPayload{
 		TenantID: 7, KnowledgeBaseID: "kb-1", KnowledgeID: "kn-1",
 		SnapshotHash: "derived-v1", FinalizesSlot: false,
@@ -252,4 +255,52 @@ func TestDerivedTemporalBackfillDoesNotReleaseLiveParseSlot(t *testing.T) {
 	require.NoError(t, db.First(&knowledge, "id = ?", "kn-1").Error)
 	require.Equal(t, types.ParseStatusFinalizing, knowledge.ParseStatus)
 	require.Equal(t, 1, knowledge.PendingSubtasksCount)
+}
+
+func stampChunkSnapshot(t *testing.T, db *gorm.DB, chunkID, snapshotHash string) {
+	t.Helper()
+	var ch types.Chunk
+	require.NoError(t, db.First(&ch, "id = ?", chunkID).Error)
+	require.NoError(t, ch.SetDerivedSnapshotHash(snapshotHash))
+	require.NoError(t, db.Model(&types.Chunk{}).Where("id = ?", chunkID).Update("metadata", ch.Metadata).Error)
+}
+
+func TestDerivedTemporalRejectsMismatchedChunkSnapshotAndWaitsForReindex(t *testing.T) {
+	var seen []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req TemporalEpisodeRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		seen = append(seen, req.Content)
+		w.Header().Set("Content-Type", "application/json")
+		require.NoError(t, json.NewEncoder(w).Encode(TemporalEpisodeResult{
+			EpisodeUUID: req.EpisodeUUID, FactUUIDs: []string{"fact-v2"}, Status: "committed",
+		}))
+	}))
+	defer server.Close()
+	service, db := newTemporalEnrichmentTestService(t, server.URL)
+	seedTemporalEnrichmentTest(t, db)
+	stampChunkSnapshot(t, db, "chunk-1", "derived-v1")
+
+	var knowledge types.Knowledge
+	require.NoError(t, db.First(&knowledge, "id = ?", "kn-1").Error)
+	require.NoError(t, knowledge.SetDerivedMetadata(&types.DerivedKnowledgeMetadata{
+		SnapshotHash: "derived-v2", SourceRevisionID: "native-unchanged",
+	}))
+	require.NoError(t, db.Model(&types.Knowledge{}).Where("id = ?", "kn-1").
+		Update("metadata", knowledge.Metadata).Error)
+
+	require.NoError(t, service.Handle(context.Background(), temporalTaskForSnapshot(t, "derived-v2")))
+	require.Empty(t, seen, "stale v1 chunks must not be submitted under v2 episode UUID")
+	require.NoError(t, db.First(&knowledge, "id = ?", "kn-1").Error)
+	require.Equal(t, types.ParseStatusFinalizing, knowledge.ParseStatus)
+	require.Equal(t, 1, knowledge.PendingSubtasksCount)
+
+	require.NoError(t, db.Model(&types.Chunk{}).Where("id = ?", "chunk-1").
+		Update("content", "Alice now works at Contoso.").Error)
+	stampChunkSnapshot(t, db, "chunk-1", "derived-v2")
+	require.NoError(t, service.Handle(context.Background(), temporalTaskForSnapshot(t, "derived-v2")))
+	require.Equal(t, []string{"Alice now works at Contoso."}, seen)
+	require.NoError(t, db.First(&knowledge, "id = ?", "kn-1").Error)
+	require.Equal(t, types.ParseStatusCompleted, knowledge.ParseStatus)
+	require.Zero(t, knowledge.PendingSubtasksCount)
 }

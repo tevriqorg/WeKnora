@@ -15,9 +15,13 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/Tencent/WeKnora/internal/agent/tools"
 	apprepo "github.com/Tencent/WeKnora/internal/application/repository"
 	appservice "github.com/Tencent/WeKnora/internal/application/service"
 	"github.com/Tencent/WeKnora/internal/config"
@@ -35,9 +39,22 @@ const (
 	serverName    = "weknora"
 	serverVersion = "1.0.0"
 
-	rateLimitKeyPrefix = "mcp:endpoint:ratelimit:"
-	lastUsedTouchEvery = time.Minute
+	rateLimitKeyPrefix  = "mcp:endpoint:ratelimit:"
+	lastUsedTouchEvery  = time.Minute
+	mcpMaxToolOutputEnv = "WEKNORA_MCP_MAX_TOOL_OUTPUT_CHARS"
 )
+
+func resolveMCPMaxToolOutputChars() int {
+	raw := strings.TrimSpace(os.Getenv(mcpMaxToolOutputEnv))
+	if raw == "" {
+		return 0
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return 0
+	}
+	return v
+}
 
 var errNoEndpoint = errors.New("mcp endpoint missing from request context")
 
@@ -58,8 +75,9 @@ type Server struct {
 	storageResolver  interfaces.StorageBackendResolver
 	endpointRepo     interfaces.MCPEndpointRepository
 	aiboxQuery       interfaces.AIBOXQueryService
-	db               *gorm.DB
-	cfg              *config.Config
+	db                 *gorm.DB
+	cfg                *config.Config
+	maxToolOutputChars int
 
 	limiter   *ratelimit.Limiter
 	lastTouch sync.Map // endpoint id -> time.Time of the last last_used_at write
@@ -98,15 +116,16 @@ func NewServer(
 		kbShareService:   kbShareService,
 		tenantService:    tenantService,
 		endpointRepo:     endpointRepo,
-		db:               db,
-		cfg:              cfg,
-		resourceCatalog:  resourceCatalog,
-		fileService:      fileService,
-		storageResolver:  storageResolver,
-		limiter:          ratelimit.New(redisClient, rateLimitKeyPrefix, time.Minute, ""),
+		db:                 db,
+		cfg:                cfg,
+		maxToolOutputChars: resolveMCPMaxToolOutputChars(),
+		resourceCatalog:    resourceCatalog,
+		fileService:        fileService,
+		storageResolver:    storageResolver,
+		limiter:            ratelimit.New(redisClient, rateLimitKeyPrefix, time.Minute, ""),
 	}
 	if sessionService != nil && db != nil {
-		s.aiboxQuery = appservice.NewAIBOXQueryService(sessionService, apprepo.NewTemporalRepository(db))
+		s.aiboxQuery = appservice.NewAIBOXQueryServiceWithKB(sessionService, apprepo.NewTemporalRepository(db), kbService)
 	}
 	// The local fallback map only grows without periodic eviction; the server
 	// lives for the whole process so the cleanup goroutine never stops.
@@ -179,6 +198,9 @@ func (s *Server) guardTool(next server.ToolHandlerFunc) server.ToolHandlerFunc {
 			return mcp.NewToolResultError("rate limit exceeded for this endpoint, retry shortly"), nil
 		}
 		s.touchLastUsed(ctx, ep.ID)
+		if s.maxToolOutputChars > 0 {
+			ctx = tools.WithOutputBudget(ctx, s.maxToolOutputChars)
+		}
 		result, err := next(ctx, req)
 		if err != nil {
 			return result, err

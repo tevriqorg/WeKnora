@@ -637,6 +637,16 @@ func (s *knowledgeService) processChunks(ctx context.Context,
 		return nil
 	}
 
+	// Bind persisted chunks to the exact derived snapshot that produced them so
+	// temporal enrichment can reject stale chunks when metadata advances ahead of reindexing.
+	if derivedMeta, err := knowledge.DerivedMetadata(); err == nil && derivedMeta != nil && strings.TrimSpace(derivedMeta.SnapshotHash) != "" {
+		for _, ch := range insertChunks {
+			if err := ch.SetDerivedSnapshotHash(derivedMeta.SnapshotHash); err != nil {
+				logger.Warnf(ctx, "Failed to stamp derived snapshot hash on chunk %s: %v", ch.ID, err)
+			}
+		}
+	}
+
 	// Save chunks to database — ALWAYS, regardless of indexing strategy.
 	// Chunks are needed for wiki generation, graph extraction, and summary generation
 	// even when vector/keyword indexing is disabled.

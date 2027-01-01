@@ -22,14 +22,23 @@ type aiboxDocumentSearcher interface {
 	SearchKnowledge(context.Context, []string, []string, []types.TagScope, string, *types.KnowledgeSearchOptions) (*types.RetrievalResult, error)
 }
 
+type aiboxKnowledgeBaseLookup interface {
+	GetKnowledgeBaseByIDOnly(ctx context.Context, id string) (*types.KnowledgeBase, error)
+}
+
 type aiboxQueryService struct {
 	documents    aiboxDocumentSearcher
 	temporalRepo *apprepo.TemporalRepository
+	kbs          aiboxKnowledgeBaseLookup
 	adapterURL   string
 }
 
 func NewAIBOXQueryService(session interfaces.SessionService, repo *apprepo.TemporalRepository) interfaces.AIBOXQueryService {
-	return &aiboxQueryService{documents: session, temporalRepo: repo, adapterURL: strings.TrimSpace(os.Getenv(temporalAdapterURLEnv))}
+	return NewAIBOXQueryServiceWithKB(session, repo, nil)
+}
+
+func NewAIBOXQueryServiceWithKB(session interfaces.SessionService, repo *apprepo.TemporalRepository, kbs aiboxKnowledgeBaseLookup) interfaces.AIBOXQueryService {
+	return &aiboxQueryService{documents: session, temporalRepo: repo, kbs: kbs, adapterURL: strings.TrimSpace(os.Getenv(temporalAdapterURLEnv))}
 }
 
 func parseAIBOXTime(raw string) (*time.Time, error) {
@@ -178,8 +187,25 @@ func (s *aiboxQueryService) Query(ctx context.Context, input types.AIBOXQueryInp
 		result.DegradedReasons = append(result.DegradedReasons, "temporal adapter is not configured")
 		return result, nil
 	}
-	var groups, generations []string
+	var temporalKBIDs []string
 	for _, kbID := range input.KBIDs {
+		if s.kbs != nil {
+			kb, err := s.kbs.GetKnowledgeBaseByIDOnly(ctx, kbID)
+			if err != nil {
+				return nil, fmt.Errorf("resolve knowledge base %s for temporal scope: %w", kbID, err)
+			}
+			if kb != nil && !kb.IndexingStrategy.IsTemporalEnabled() {
+				continue
+			}
+		}
+		temporalKBIDs = append(temporalKBIDs, kbID)
+	}
+	if len(temporalKBIDs) == 0 {
+		result.TemporalRequired = false
+		return result, nil
+	}
+	var groups, generations []string
+	for _, kbID := range temporalKBIDs {
 		generation, err := s.temporalRepo.GetActiveGeneration(ctx, tenantID, kbID)
 		if err != nil {
 			return nil, fmt.Errorf("resolve temporal generation for %s: %w", kbID, err)
@@ -241,13 +267,43 @@ func (s *aiboxQueryService) Query(ctx context.Context, input types.AIBOXQueryInp
 	}
 	for _, fact := range search.Facts {
 		authorities := map[string]struct{}{}
+		hasKnownBinding := false
 		supported := mode != types.AIBOXQueryModeCurrent
-		for _, episode := range fact.Episodes {
-			if b, exists := bindingByEpisode[episode]; exists {
-				supported = true
-				if b.AuthorityKey != "" {
-					authorities[b.AuthorityKey] = struct{}{}
+		if mode == types.AIBOXQueryModeValidAt || mode == types.AIBOXQueryModeKnownAt {
+			for _, episode := range fact.Episodes {
+				if _, exists := bindingByEpisode[episode]; exists {
+					hasKnownBinding = true
+					break
 				}
+			}
+			if hasKnownBinding {
+				supported = false
+			}
+		}
+		for _, episode := range fact.Episodes {
+			b, exists := bindingByEpisode[episode]
+			if !exists {
+				continue
+			}
+			if b.AuthorityKey != "" {
+				authorities[b.AuthorityKey] = struct{}{}
+			}
+			switch mode {
+			case types.AIBOXQueryModeCurrent:
+				supported = true
+			case types.AIBOXQueryModeValidAt:
+				if b.TemporalStatus != types.TemporalStatusStale {
+					supported = true
+				}
+			case types.AIBOXQueryModeKnownAt:
+				if effectiveTime == nil {
+					supported = true
+				} else if (b.CreatedAt.IsZero() || !b.CreatedAt.After(*effectiveTime)) &&
+					(b.SupersededAt == nil || b.SupersededAt.After(*effectiveTime)) {
+					supported = true
+				}
+			default:
+				supported = true
 			}
 		}
 		if !supported {

@@ -48,6 +48,7 @@ func TestDerivedTemporalInFlightOldWorkerCannotResurrectStaleBinding(t *testing.
 		SnapshotHash: "derived-v1", SourceRevisionID: "native-unchanged",
 	}))
 	require.NoError(t, db.Model(&types.Knowledge{}).Where("id = ?", "kn-1").Update("metadata", knowledge.Metadata).Error)
+	stampChunkSnapshot(t, db, "chunk-1", "derived-v1")
 
 	firstDone := make(chan error, 1)
 	firstTask := temporalTaskForSnapshot(t, "derived-v1")
@@ -61,6 +62,7 @@ func TestDerivedTemporalInFlightOldWorkerCannotResurrectStaleBinding(t *testing.
 	// v2 publishes corrected chunks and metadata while the old adapter is blocked.
 	require.NoError(t, db.Model(&types.Chunk{}).Where("id = ?", "chunk-1").
 		Update("content", "Alice now works at Contoso.").Error)
+	stampChunkSnapshot(t, db, "chunk-1", "derived-v2")
 	require.NoError(t, knowledge.SetDerivedMetadata(&types.DerivedKnowledgeMetadata{
 		SnapshotHash: "derived-v2", SourceRevisionID: "native-unchanged",
 	}))
@@ -129,6 +131,7 @@ func TestDerivedTemporalSupersededWorkerCannotReleaseNewFinalizeSlot(t *testing.
         SnapshotHash: "derived-v1", SourceRevisionID: "native-unchanged",
     }))
     require.NoError(t, db.Model(&types.Knowledge{}).Where("id = ?", "kn-1").Update("metadata", knowledge.Metadata).Error)
+    stampChunkSnapshot(t, db, "chunk-1", "derived-v1")
 
     firstDone := make(chan error, 1)
     go func() { firstDone <- service.Handle(context.Background(), temporalTaskForSnapshot(t, "derived-v1")) }()
@@ -140,6 +143,7 @@ func TestDerivedTemporalSupersededWorkerCannotReleaseNewFinalizeSlot(t *testing.
 
     require.NoError(t, db.Model(&types.Chunk{}).Where("id = ?", "chunk-1").
         Update("content", "Alice now works at Contoso.").Error)
+    stampChunkSnapshot(t, db, "chunk-1", "derived-v2")
     require.NoError(t, knowledge.SetDerivedMetadata(&types.DerivedKnowledgeMetadata{
         SnapshotHash: "derived-v2", SourceRevisionID: "native-unchanged",
     }))
